@@ -3,7 +3,7 @@
     "schema": 1,
     "id": "com.iduanju.hongguo",
     "name": "红果短剧",
-    "version": "2.0.21",
+    "version": "2.0.22",
     "author": {
       "name": "iDuanJu"
     },
@@ -76,7 +76,8 @@
             "passport_auth_status_ss"
           ]
         }
-      ]
+      ],
+      "proxy": "direct"
     },
     "capabilities": [
       "home",
