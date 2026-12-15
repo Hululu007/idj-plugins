@@ -53,6 +53,7 @@ async function runtime({ storage = new Map(), reply = fixture, request } = {}) {
       ensureDevice, registerPlayerV5, loadSavedPlayerV5, savePlayerV5,
       playerBasePairs, playerBindingHeaders, needsPlayerBindingMigration,
       tryPreload, trySingleV5, tryTab, tryIdentityPlay, materialize, fetchAppDirectory,
+      rememberEpisodeOrder, tryV5Player, tryV5Std, tryV5Default, tryFactorV5, signFactorV5,
       observeSign(observer) {
         const original = signV5;
         signV5 = function (...args) {
@@ -675,4 +676,124 @@ test('accountHistory uses App explicit episode when Web history is clamped to a 
   assert.equal(res.items[0].episodeNumber, 60);
   assert.equal(res.items[0].episodeCount, 60);
   assert.equal(res.items[0].updatedAtMs, 1796397274000);
+});
+
+test('fresh install provisions a durable per-install tt-data device before playback', async () => {
+  const storage = new Map();
+  const r = await runtime({
+    storage,
+    request: async o => {
+      if (o.url.includes('/device_register/')) return { status: 200, body: JSON.stringify(fixture) };
+      return { status: 200, headers: { date: new Date().toUTCString() }, body: '' };
+    },
+  });
+  r.stubPlayback();
+  await r.plugin.play({ episodeId: '9000000000000000010' });
+  assert.equal(r.requests.filter(x => x.url.includes('/device_register/')).length, 1);
+  assertBinding(r.identities[0]);
+  assertBinding(storage.get('hg.player.v5.v1'));
+});
+
+test('5-episode adjacent batching resolves 5 consecutive episodes in one V5 call and consumes cache once', async () => {
+  const eps = ['9100000000000001', '9100000000000002', '9100000000000003', '9100000000000004', '9100000000000005'];
+  const mkEntry = id => ({
+    video_model: JSON.stringify({
+      video_list: [{ main_url: `https://media.example.test/${id}.mp4`, definition: '1080p', codec_type: 'bytevc1', bitrate: 1500000 }],
+    }),
+  });
+  const storage = new Map([['hg.player.v5.v1', { ...oldIdentity, bindingVersion: 1, device_token: 'tok', klink_egdi: 'eg' }]]);
+  let v5Calls = 0;
+  const r = await runtime({
+    storage,
+    request: async o => {
+      if (o.url.includes('/novel/player/multi_video_model/player/v1')) {
+        v5Calls++;
+        const payload = JSON.parse(gunzipSync(Buffer.from(o.body, 'base64')).toString('utf8'));
+        assert.deepEqual(payload.mixed_video_id_map['1004'], eps);
+        const bucket = {};
+        for (const id of eps) bucket[id] = mkEntry(id);
+        return { status: 200, body: JSON.stringify({ code: 0, data: { '1004': bucket } }) };
+      }
+      return { status: 200, headers: { date: new Date().toUTCString() }, body: '' };
+    },
+  });
+  r.api.rememberEpisodeOrder(eps.map((id, idx) => ({ id, name: `第${idx + 1}集` })), '1004');
+  for (const id of eps) {
+    const out = await r.plugin.play({ episodeId: id });
+    assert.equal(out.streams[0].url, `https://media.example.test/${id}.mp4`);
+  }
+  assert.equal(v5Calls, 1, 'all 5 consecutive episodes must be served from one V5 batch call');
+});
+
+test('falls back through v5_std, v5_default, and independent factor proof when F13 routes return empty 200', async () => {
+  const storage = new Map([['hg.player.v5.v1', { ...oldIdentity, bindingVersion: 1, device_token: 'tok', klink_egdi: 'eg' }]]);
+  const hitPaths = [];
+  const mkOk = url => ({
+    status: 200,
+    body: JSON.stringify({
+      code: 0,
+      data: {
+        '1004': { '9200000000000001': { video_model: JSON.stringify({ video_list: [{ main_url: url, definition: '1080p', codec_type: 'bytevc1', bitrate: 1500000 }] }) } },
+        video_model: JSON.stringify({ video_list: [{ main_url: url, definition: '1080p', codec_type: 'bytevc1', bitrate: 1500000 }] }),
+      },
+    }),
+  });
+  // Case A: v5_default succeeds after single_v5/v5_player/v5_std/preload return empty 200
+  const rDefault = await runtime({
+    storage: new Map(storage),
+    request: async o => {
+      const p = new URL(o.url).pathname;
+      hitPaths.push(p);
+      if (p === '/novel/player/multi_video_model/default/v1') return mkOk('https://media.example.test/default.mp4');
+      return { status: 200, headers: { date: new Date().toUTCString() }, body: '' };
+    },
+  });
+  const resDef = await rDefault.plugin.play({ episodeId: '9200000000000001' });
+  assert.equal(resDef.streams[0].url, 'https://media.example.test/default.mp4');
+  assert.ok(hitPaths.includes('/novel/player/multi_video_model/v1/'), 'must try v5_std before v5_default');
+  assert.ok(hitPaths.includes('/novel/player/multi_video_model/default/v1'), 'must reach v5_default');
+
+  // Case B: independent factor proof route succeeds directly
+  const rFactor = await runtime({
+    storage: new Map(storage),
+    request: async o => {
+      if (o.url.includes('/novel/player/video_model/v1/')) return mkOk('https://media.example.test/factor.mp4');
+      return { status: 200, headers: { date: new Date().toUTCString() }, body: '' };
+    },
+  });
+  const resFac = await rFactor.api.tryFactorV5('9200000000000001', 0, oldIdentity, true, [], { sawEmpty: false, netErr: 0, gotHttp: 0 });
+  assert.equal(resFac.streams[0].url, 'https://media.example.test/factor.mp4');
+});
+
+test('retries with os_player compatibility flags when default returns only undecodable bytevc2', async () => {
+  const seenDeviceLevels = [];
+  const r = await runtime({
+    request: async o => {
+      if (o.url.includes('/novel/player/multi_video_model/player/v1')) {
+        const payload = JSON.parse(gunzipSync(Buffer.from(o.body, 'base64')).toString('utf8'));
+        seenDeviceLevels.push({ level: payload.biz_param.device_level, osPlayer: payload.biz_param.use_os_player, soLoad: new URL(o.url).searchParams.get('player_so_load') });
+        if (payload.biz_param.use_os_player) {
+          return {
+            status: 200,
+            body: JSON.stringify({
+              code: 0,
+              data: { '1004': { '9300000000000001': { video_model: JSON.stringify({ video_list: [{ main_url: 'https://media.example.test/h264.mp4', definition: '1080p', codec_type: 'h264', bitrate: 1500000 }] }) } } },
+            }),
+          };
+        }
+        return {
+          status: 200,
+          body: JSON.stringify({
+            code: 0,
+            data: { '1004': { '9300000000000001': { video_model: JSON.stringify({ video_list: [{ main_url: 'https://media.example.test/vvc.mp4', definition: '1080p', codec_type: 'bytevc2', bitrate: 1500000 }] }) } } },
+          }),
+        };
+      }
+      return { status: 200, headers: { date: new Date().toUTCString() }, body: '' };
+    },
+  });
+  const out = await r.api.tryV5Player('9300000000000001', 0, oldIdentity, true, [], { sawEmpty: false, netErr: 0, gotHttp: 0 }, '1004');
+  assert.equal(out.streams[0].url, 'https://media.example.test/h264.mp4');
+  assert.ok(seenDeviceLevels.some(x => x.level === 4 && x.osPlayer === false && x.soLoad === '1'));
+  assert.ok(seenDeviceLevels.some(x => x.level === 0 && x.osPlayer === true && x.soLoad === '0'));
 });
